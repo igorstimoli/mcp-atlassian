@@ -1,0 +1,2 @@
+notes: |
+  With a project allowlist, include the project key. The server can verify a task that still appears on the project's scheme or one observed for that project by the running MCP process. The in-memory association expires after 24 hours and is cleared on restart. Jira still enforces the task's own access permissions.

@@ -14,6 +14,15 @@ class WorkflowRequestModel(BaseModel):
     model_config = ConfigDict(extra="forbid", alias_generator=to_camel)
 
 
+class WorkflowAssignmentMapping(BaseModel):
+    """Mapping of two Jira status IDs for an issue type workflow change."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    old_status_id: str = Field(pattern=r"^\d+$", serialization_alias="oldStatusId")
+    new_status_id: str = Field(pattern=r"^\d+$", serialization_alias="newStatusId")
+
+
 class WorkflowStatusDefinition(WorkflowRequestModel):
     """A status to reuse by ID or create as part of a workflow."""
 

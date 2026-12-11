@@ -33,13 +33,13 @@ from .sprints import SprintsMixin
 from .transitions import TransitionsMixin
 from .users import UsersMixin
 from .watchers import WatchersMixin
-from .workflows import WorkflowsMixin
+from .workflow_schemes import WorkflowSchemesMixin
 from .worklog import WorklogMixin
 
 
 class JiraFetcher(
     ProjectsMixin,
-    WorkflowsMixin,
+    WorkflowSchemesMixin,
     FieldsMixin,
     FieldOptionsMixin,
     FormsApiMixin,  # Use new Forms REST API instead of FormsMixin

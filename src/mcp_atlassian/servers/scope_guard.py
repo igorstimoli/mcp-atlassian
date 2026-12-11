@@ -189,6 +189,15 @@ JIRA_SCOPE_POLICY = ScopePolicy(
             "workflow",
             "status_definitions",
             "status_category",
+            # Usage cursors only page workflows from the verified search results.
+            "include_issue_types",
+            "project_usage_workflow_id",
+            "project_usage_page_token",
+            # Scheme, status and task operations verify these in the fetcher.
+            "workflow_id",
+            "status_id",
+            "status_mappings",
+            "task_id",
             "state",
             "start_date",
             "end_date",
