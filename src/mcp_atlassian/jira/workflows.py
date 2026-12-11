@@ -438,6 +438,7 @@ class WorkflowsMixin(JiraClient):
                 workflow["project_usage"] = self._workflow_usage_failure(error)
                 continue
             projects = []
+            failure = None
             for project_id in dict.fromkeys(project_ids):
                 if (
                     allowed_project_ids is not None
@@ -448,12 +449,19 @@ class WorkflowsMixin(JiraClient):
                     continue
                 try:
                     project = self.jira.project(path_segment(project_id))
-                except (RequestException, ValueError):
-                    continue  # Omit contexts the caller cannot verify as visible.
+                except (RequestException, ValueError) as error:
+                    if not (
+                        isinstance(error, HTTPError)
+                        and error.response is not None
+                        and error.response.status_code in (403, 404)
+                    ):
+                        failure = self._workflow_usage_failure(error)
+                    continue
                 if (
                     not isinstance(project, dict)
                     or str(project.get("id")) != project_id
                 ):
+                    failure = {"status": "unavailable", "reason": "invalid_response"}
                     continue
                 allowed_keys = allowed_project_keys(self.config)
                 if allowed_keys is not None and project.get("key") not in allowed_keys:
@@ -471,11 +479,16 @@ class WorkflowsMixin(JiraClient):
                         ),
                     }
                 )
-            workflow["project_usage"] = {
+            project_usage = {
                 "status": "available",
                 "projects": projects,
                 "next_page_token": next_token,
             }
+            if failure is not None:
+                project_usage.update(failure)
+                if projects:
+                    project_usage["status"] = "partial"
+            workflow["project_usage"] = project_usage
 
     @handle_auth_errors("Jira workflow creation")
     def create_workflow(

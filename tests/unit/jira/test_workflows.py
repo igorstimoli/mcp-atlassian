@@ -723,6 +723,35 @@ def test_ordinary_cross_project_search_still_requires_allowed_project(
     transport.assert_not_called()
 
 
+@pytest.mark.parametrize("visible", [False, True])
+def test_terminal_project_usage_reports_failed_project_resolution(
+    http_client: Callable,
+    *,
+    visible: bool,
+) -> None:
+    project_ids = ["10000", "10002"] if visible else ["10002"]
+    replies: list[tuple[int, Any]] = [
+        (200, {"values": [{"id": "workflow", "name": "Design review"}]}),
+        (200, usage_page("projects", project_ids)),
+    ]
+    if visible:
+        replies.extend([(200, PROJECT), (200, usage_page("issueTypes", []))])
+    replies.append((503, {"errorMessages": ["Service unavailable"]}))
+    client, transport = http_client(*replies)
+
+    result = client.search_workflows(name="Design review", include_issue_types=True)
+
+    usage = result["workflows"][0]["project_usage"]
+    assert usage["status"] == ("partial" if visible else "unavailable")
+    assert usage["reason"] == "request_failed"
+    assert usage["http_status"] == 503
+    assert usage["next_page_token"] is None
+    assert [project["id"] for project in usage["projects"]] == (
+        ["10000"] if visible else []
+    )
+    assert requests(transport)[-1][1] == "/rest/api/2/project/10002"
+
+
 def test_cross_project_usage_keeps_visible_results_with_mixed_permissions(
     http_client: Callable,
 ) -> None:

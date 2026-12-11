@@ -186,6 +186,8 @@ Set `include_issue_types: true` with a `project_key` to add `issue_type_usage` t
 To see where a workflow is used, supply its exact `name` and `include_issue_types: true`. Each matching workflow has a `project_usage` page with up to ten project contexts. Continue with the same workflow search filters and offset, passing the workflow's ID as `project_usage_workflow_id` and its `project_usage.next_page_token` as `project_usage_page_token`. Follow any remaining cursor even if the page is empty. Under `JIRA_PROJECTS_FILTER`, this exact-name lookup searches the allowlisted projects and paginates distinct exact matches. Any returned contexts must be visible and allowlisted.
 
 `status: available` with an empty `issue_types` array confirms zero assignments in that project. `status: unavailable` reports an unsuccessful lookup with its reason and HTTP status when available. Results contain issue type IDs when Jira withholds the names.
+
+If a project lookup fails on a project usage page, its status is `partial` when other contexts were retrieved and `unavailable` otherwise. Retry the same page to retrieve the missing contexts. Jira projects that return 403 or 404 are omitted as outside the caller's visible results.
 </Note>
 
 ---
