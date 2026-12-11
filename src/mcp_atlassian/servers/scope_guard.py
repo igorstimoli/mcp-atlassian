@@ -185,6 +185,10 @@ JIRA_SCOPE_POLICY = ScopePolicy(
             "icon_url",
             "transition_id",
             "name",
+            # Workflow payloads use the verified project scope in WorkflowsMixin.
+            "workflow",
+            "status_definitions",
+            "status_category",
             "state",
             "start_date",
             "end_date",

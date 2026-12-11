@@ -235,7 +235,17 @@ def _schema_type(schema: dict[str, Any]) -> str | None:
     return None
 
 
-def _dummy(schema: dict[str, Any]) -> Any:
+def _dummy(schema: dict[str, Any], definitions: dict[str, Any]) -> Any:
+    reference = schema.get("$ref", "")
+    if reference.startswith("#/$defs/"):
+        return _dummy(definitions[reference.removeprefix("#/$defs/")], definitions)
+    if schema.get("enum"):
+        return schema["enum"][0]
+    if schema.get("type") == "object":
+        return {
+            name: _dummy(schema["properties"][name], definitions)
+            for name in schema.get("required", [])
+        }
     if schema.get("pattern") == NUMERIC_ID_PATTERN:
         return "1"
     return {
@@ -251,6 +261,7 @@ def _dummy(schema: dict[str, Any]) -> Any:
 def _arguments(tool: Any, values: dict[str, Any]) -> dict[str, Any]:
     props = tool.parameters.get("properties", {})
     required = set(tool.parameters.get("required", []))
+    definitions = tool.parameters.get("$defs", {})
     args: dict[str, Any] = {}
     for name, schema in props.items():
         if name in values:
@@ -261,7 +272,7 @@ def _arguments(tool: Any, values: dict[str, Any]) -> dict[str, Any]:
                 value = int(value) if str(value).isdigit() else 1
             args[name] = value
         elif name in required:
-            args[name] = _dummy(schema)
+            args[name] = _dummy(schema, definitions)
     return args
 
 

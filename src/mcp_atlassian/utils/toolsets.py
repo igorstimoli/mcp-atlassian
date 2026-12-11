@@ -1,6 +1,6 @@
 """Toolset definitions and filtering utilities for MCP Atlassian.
 
-Groups 98 tools into 25 named toolsets controlled via the TOOLSETS env var.
+Groups 102 tools into 25 named toolsets controlled via the TOOLSETS env var.
 Supports 'all', 'default', and comma-separated toolset names.
 """
 
@@ -47,7 +47,7 @@ JIRA_TOOLSETS: dict[str, ToolsetDefinition] = {
     ),
     "jira_projects": ToolsetDefinition(
         name="jira_projects",
-        description="Project, version, and component management",
+        description="Project, version, component, and workflow management",
         default=False,
     ),
     "jira_agile": ToolsetDefinition(

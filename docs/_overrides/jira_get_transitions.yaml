@@ -1,2 +1,2 @@
 notes: |
-  `required_fields` covers only transition **screen** fields. Jira workflow **validators** (e.g. "Time Spent required") are not exposed through the REST API — a transition may still be rejected even when all `required_fields` are satisfied.
+  `required_fields` covers transition **screen** fields. Jira also checks workflow validators when applying a transition. On Jira Cloud, `jira_search_workflows` can read the workflow definition and any rules Jira exposes there.
