@@ -19,6 +19,12 @@ from mcp_atlassian.jira.constants import (
 from mcp_atlassian.jira.forms_common import convert_datetime_to_timestamp
 from mcp_atlassian.models.jira import JiraAttachment
 from mcp_atlassian.models.jira.common import JiraUser
+from mcp_atlassian.models.jira.workflow_requests import (
+    StatusCategory,
+    WorkflowCreateDefinition,
+    WorkflowStatusDefinition,
+    WorkflowUpdateDefinition,
+)
 from mcp_atlassian.servers.async_utils import run_fetcher_call
 from mcp_atlassian.servers.dependencies import get_jira_fetcher
 from mcp_atlassian.servers.error_handling import ErrorPreservingFastMCP
@@ -3930,6 +3936,163 @@ async def get_all_projects(
         ]
 
     return json.dumps(projects, indent=2, ensure_ascii=False)
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "cloud_only", "toolset:jira_projects"},
+    annotations={"title": "Search Workflows", "readOnlyHint": True},
+)
+async def search_workflows(
+    ctx: Context,
+    project_key: Annotated[
+        str | None,
+        Field(description="Project key, such as KAN. Omit for all visible workflows."),
+    ] = None,
+    name: Annotated[
+        str | None,
+        Field(description="Exact workflow name (case-insensitive) for full details."),
+    ] = None,
+    start_at: Annotated[
+        int,
+        Field(description="Page offset. Use next_start_at from the prior page.", ge=0),
+    ] = 0,
+    limit: Annotated[
+        int,
+        Field(description="Maximum number of workflows per page (1–50).", ge=1, le=50),
+    ] = 20,
+) -> str:
+    """List visible global and project workflows on Jira Cloud.
+
+    Omit the name to list summaries. Give the exact name to read the matching
+    definitions, including status metadata and transition links. Directed
+    transitions use links[].fromStatusReference and toStatusReference. Initial
+    and global transitions can have no explicit source links.
+
+    Follow next_start_at with the same filters, even if a page has no exact
+    match. The total counts Jira's candidates before exact-name matching.
+
+    Site-wide visibility depends on Administer Jira. Project workflows can also
+    be read with Administer projects or View (read-only) workflow permission.
+    A project key is required when JIRA_PROJECTS_FILTER is configured.
+    """
+    jira = await get_jira_fetcher(ctx)
+    result = await run_fetcher_call(
+        jira.search_workflows,
+        project_key=project_key,
+        name=name,
+        start_at=start_at,
+        limit=limit,
+    )
+    return json.dumps(result, indent=2, ensure_ascii=False)
+
+
+@jira_mcp.tool(
+    tags={"jira", "write", "cloud_only", "toolset:jira_projects"},
+    annotations={
+        "title": "Create Workflow",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+    },
+)
+@check_write_access
+async def create_workflow(
+    ctx: Context,
+    workflow: WorkflowCreateDefinition,
+    *,
+    status_definitions: list[WorkflowStatusDefinition] | None = None,
+    project_key: str | None = None,
+    validate_only: bool = False,
+) -> str:
+    """Create one Jira Cloud workflow, or validate the same request without saving.
+
+    Omit project_key for a global workflow, or provide a team-managed project
+    key for project scope. Pass supporting statuses in status_definitions:
+    include an id to reuse a status, and use a UUID reference for a proposed
+    new status. Reference these statuses in the graph.
+    This operation creates the workflow definition independently of its scheme.
+    """
+    jira = await get_jira_fetcher(ctx)
+    result = await run_fetcher_call(
+        jira.create_workflow,
+        workflow,
+        status_definitions=status_definitions,
+        project_key=project_key,
+        validate_only=validate_only,
+    )
+    return json.dumps(result, indent=2, ensure_ascii=False)
+
+
+@jira_mcp.tool(
+    tags={"jira", "write", "cloud_only", "toolset:jira_projects"},
+    annotations={
+        "title": "Update Workflow",
+        "readOnlyHint": False,
+        "destructiveHint": True,
+    },
+)
+@check_write_access
+async def update_workflow(
+    ctx: Context,
+    workflow: WorkflowUpdateDefinition,
+    *,
+    status_definitions: list[WorkflowStatusDefinition] | None = None,
+    project_key: str | None = None,
+    validate_only: bool = False,
+) -> str:
+    """Replace the graph of one Jira Cloud workflow, or validate without saving.
+
+    Read the workflow first and pass its id, version.id, version.versionNumber,
+    and the complete desired statuses and transitions, retaining existing
+    transition IDs and rules to preserve them. Supply defaultStatusMappings
+    or per-project and issue-type statusMappings when removing statuses with
+    existing work items. The v3 update schema keeps the existing name.
+    If Jira returns a taskId, the update is asynchronous.
+
+    A supplied project_key must own the workflow. Omit it for a global
+    workflow. Project-scoped updates require an allowed project key when
+    JIRA_PROJECTS_FILTER is configured.
+    """
+    jira = await get_jira_fetcher(ctx)
+    result = await run_fetcher_call(
+        jira.update_workflow,
+        workflow,
+        status_definitions=status_definitions,
+        project_key=project_key,
+        validate_only=validate_only,
+    )
+    return json.dumps(result, indent=2, ensure_ascii=False)
+
+
+@jira_mcp.tool(
+    tags={"jira", "write", "cloud_only", "toolset:jira_projects"},
+    annotations={
+        "title": "Create Status",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+    },
+)
+@check_write_access
+async def create_status(
+    ctx: Context,
+    name: Annotated[str, Field(description="Name of the new status.", min_length=1)],
+    status_category: StatusCategory,
+    project_key: str | None = None,
+    description: str | None = None,
+) -> str:
+    """Create one Jira Cloud status and return its ID.
+
+    Omit project_key for a global status, or provide a team-managed project key
+    for project scope. Use the returned ID when adding the status to a workflow.
+    """
+    jira = await get_jira_fetcher(ctx)
+    result = await run_fetcher_call(
+        jira.create_status,
+        name,
+        status_category,
+        project_key=project_key,
+        description=description,
+    )
+    return json.dumps(result, indent=2, ensure_ascii=False)
 
 
 @jira_mcp.tool(

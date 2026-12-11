@@ -91,10 +91,7 @@ def _sanitize_schema_for_compatibility(tool: MCPTool) -> MCPTool:
     are left untouched. FastMCP/Pydantic can emit nested nullable unions on
     Python 3.10, so nullable branches are resolved recursively.
 
-    Note: Only top-level ``properties`` are processed.  Nested schemas
-    (e.g. ``items`` of arrays or ``properties`` of sub-objects) are not
-    walked.  This is sufficient for current tool definitions; extend if
-    nested ``anyOf`` patterns appear in the future.
+    Process nested properties and array items as well as top-level properties.
 
     Args:
         tool: The MCP tool whose inputSchema will be sanitized in-place.
@@ -104,10 +101,6 @@ def _sanitize_schema_for_compatibility(tool: MCPTool) -> MCPTool:
     """
     schema = tool.inputSchema
     if not schema or not isinstance(schema, dict):
-        return tool
-
-    properties = schema.get("properties")
-    if not properties or not isinstance(properties, dict):
         return tool
 
     def resolve_nullable_schema(schema_def: dict[str, Any]) -> dict[str, Any] | None:
@@ -129,22 +122,23 @@ def _sanitize_schema_for_compatibility(tool: MCPTool) -> MCPTool:
 
         return {key: value for key, value in resolved.items() if key != "anyOf"}
 
-    for _prop_name, prop_def in properties.items():
+    def sanitize_property(prop_def: Any) -> None:
         if not isinstance(prop_def, dict):
-            continue
-
+            return
         resolved_schema = resolve_nullable_schema(prop_def)
-        if resolved_schema is None:
-            continue
+        if resolved_schema is not None:
+            # Preserve outer metadata when both schema levels provide it.
+            prop_def.pop("anyOf")
+            for key, value in resolved_schema.items():
+                if key not in {"default", "description"} or key not in prop_def:
+                    prop_def[key] = value
+        properties = prop_def.get("properties")
+        if isinstance(properties, dict):
+            for child in properties.values():
+                sanitize_property(child)
+        sanitize_property(prop_def.get("items"))
 
-        # Collapse: pull the real schema up, drop anyOf, and preserve outer
-        # metadata such as description/default when both levels provide it.
-        prop_def.pop("anyOf")
-        for key, value in resolved_schema.items():
-            if key in {"default", "description"} and key in prop_def:
-                continue
-            prop_def[key] = value
-
+    sanitize_property(schema)
     return tool
 
 

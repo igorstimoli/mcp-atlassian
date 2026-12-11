@@ -1,0 +1,28 @@
+notes: |
+  Set `validate_only: true` to use Jira's validation endpoint and receive warnings and errors without saving. For example, this validates a global workflow with one proposed status and its initial transition:
+
+  ```json
+  {
+    "workflow": {
+      "name": "Review workflow",
+      "description": "A single-step workflow for review",
+      "startPointLayout": {"x": 0, "y": 0},
+      "statuses": [
+        {"statusReference": "096fc2f4-aa13-4f4a-8aa3-204acf4c257c",
+         "layout": {"x": 50, "y": 50}, "properties": {}}
+      ],
+      "transitions": [
+        {"id": "1", "name": "Create", "description": "", "type": "INITIAL",
+         "links": [], "actions": [], "triggers": [], "validators": [], "properties": {},
+         "toStatusReference": "096fc2f4-aa13-4f4a-8aa3-204acf4c257c"}
+      ]
+    },
+    "status_definitions": [
+      {"name": "Awaiting review", "statusCategory": "TODO",
+       "statusReference": "096fc2f4-aa13-4f4a-8aa3-204acf4c257c", "description": ""}
+    ],
+    "validate_only": true
+  }
+  ```
+
+  Supply a team-managed project key for a project-scoped workflow. Use UUID references for proposed new statuses. Supported transition rules and rule parameters depend on Jira and the installed apps. A project allowlist prevents creating global workflows. The tool, including validation, is hidden in server read-only mode.

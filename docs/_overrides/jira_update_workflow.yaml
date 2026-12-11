@@ -1,0 +1,6 @@
+notes: |
+  Start from `jira_search_workflows` with the exact name. Keep the latest version object, the complete desired graph, and the IDs of transitions you retain. Status layouts sent to Jira require `statusReference` and `properties`. When reusing a status, pass its existing ID in `status_definitions` if you supply its definition. Direct links reference source statuses by `fromStatusReference` and transitions name their destination by `toStatusReference`.
+
+  To remove a status, provide `defaultStatusMappings` with `oldStatusReference` and `newStatusReference`, or supply `statusMappings` entries with `projectId`, `issueTypeId`, and `statusMigrations`. Pass existing transition IDs to Jira to preserve their identity. An update can affect every project using a global workflow. When a project allowlist is configured, only workflows owned by the requested allowlisted project can be updated.
+
+  A revision conflict requires a fresh read and review of the replacement graph. `validate_only: true` invokes Jira's validation endpoint without saving. The tool, including validation, is hidden in server read-only mode.
