@@ -13,9 +13,10 @@ from mcp_atlassian.exceptions import (
     MCPAtlassianAuthenticationError,
     ScopeViolationError,
 )
+from mcp_atlassian.jira import JiraFetcher
 from mcp_atlassian.jira.config import JiraConfig
-from mcp_atlassian.jira.workflows import WorkflowsMixin
 from mcp_atlassian.models.jira.workflow_requests import (
+    WorkflowAssignmentMapping,
     WorkflowCreateDefinition,
     WorkflowStatusDefinition,
     WorkflowUpdateDefinition,
@@ -48,9 +49,9 @@ GRAPH = {
 @pytest.fixture
 def http_client(
     monkeypatch: pytest.MonkeyPatch,
-) -> Callable[..., tuple[WorkflowsMixin, Mock]]:
-    def create(*replies: tuple[int, Any], **config: Any) -> tuple[WorkflowsMixin, Mock]:
-        client = WorkflowsMixin(
+) -> Callable[..., tuple[JiraFetcher, Mock]]:
+    def create(*replies: tuple[Any, ...], **config: Any) -> tuple[JiraFetcher, Mock]:
+        client = JiraFetcher(
             JiraConfig(
                 auth_type="basic",
                 username="test@example.com",
@@ -61,13 +62,17 @@ def http_client(
         responses = iter(replies)
 
         def send(request: PreparedRequest, **options: Any) -> Response:
-            status, payload = next(responses)
+            status, payload, *headers = next(responses)
             response = Response()
             response.status_code = status
             response.url = request.url
             response.request = request
             response.headers["Content-Type"] = "application/json"
-            response._content = json.dumps(payload).encode()
+            if headers:
+                response.headers.update(headers[0])
+            response._content = (
+                json.dumps(payload).encode() if payload is not None else b""
+            )
             return response
 
         transport = Mock(side_effect=send)
@@ -193,12 +198,19 @@ def test_create_workflow_preserves_rules_and_routes_validation(
     http_client: Callable, *, validate_only: bool
 ) -> None:
     upstream = {"errors": []} if validate_only else {"workflows": [{"id": "new"}]}
-    client, transport = http_client((200, upstream))
+    live_status = {
+        "id": "10001",
+        "name": "Open",
+        "statusCategory": "TODO",
+        "description": "Original Jira description",
+        "scope": GLOBAL_SCOPE,
+    }
+    client, transport = http_client((200, [live_status]), (200, upstream))
     workflow = WorkflowCreateDefinition.model_validate({"name": "Example", **GRAPH})
     status = WorkflowStatusDefinition.model_validate(
         {
-            "name": "Open",
-            "statusCategory": "TODO",
+            "name": "Submitted label",
+            "statusCategory": "DONE",
             "statusReference": "1",
             "id": "10001",
         }
@@ -211,7 +223,8 @@ def test_create_workflow_preserves_rules_and_routes_validation(
         == upstream
     )
 
-    method, path, body = requests(transport)[0]
+    assert requests(transport)[0] == ("GET", "/rest/api/3/statuses", {"id": ["10001"]})
+    method, path, body = requests(transport)[1]
     assert method == "POST"
     assert path == "/rest/api/3/workflows/create" + (
         "/validation" if validate_only else ""
@@ -228,6 +241,7 @@ def test_create_workflow_preserves_rules_and_routes_validation(
                 "statusCategory": "TODO",
                 "statusReference": "1",
                 "id": "10001",
+                "description": "Original Jira description",
             }
         ],
     }
@@ -436,3 +450,721 @@ def test_blank_project_key_cannot_create_global_resources(
         client.create_status("Checking", "IN_PROGRESS", project_key=project_key)
 
     transport.assert_not_called()
+
+
+def usage_page(
+    field: str, ids: list[str], next_token: str | None = None
+) -> dict[str, Any]:
+    """Build the Jira Cloud project or issue type usage page."""
+    return {
+        field: {"values": [{"id": id_} for id_ in ids], "nextPageToken": next_token}
+    }
+
+
+def test_project_usage_lists_paginated_custom_types_for_only_the_exact_workflow(
+    http_client: Callable,
+) -> None:
+    project = {"id": "20001", "key": "CUSTOM", "name": "Custom Project"}
+    workflow = {
+        "id": "matching",
+        "name": "Custom review",
+        "scope": GLOBAL_SCOPE,
+        **GRAPH,
+    }
+    client, transport = http_client(
+        (200, project),
+        (200, {"values": [workflow, {"id": "another", "name": "Custom review copy"}]}),
+        (200, usage_page("issueTypes", ["30009"], "type-cursor")),
+        (200, usage_page("issueTypes", ["30010", "30009"])),
+        (200, [{"id": "30009", "name": "Partner Escalation"}]),
+        projects_filter="CUSTOM",
+    )
+
+    result = client.search_workflows(
+        project_key="custom", name="Custom review", include_issue_types=True
+    )
+
+    assert result["workflows"] == [
+        {
+            **workflow,
+            "issue_type_usage": {
+                "status": "available",
+                "issue_types": [
+                    {"id": "30009", "name": "Partner Escalation"},
+                    {"id": "30010"},
+                ],
+            },
+        }
+    ]
+    usage_path = "/rest/api/3/workflow/matching/project/20001/issueTypeUsages"
+    assert requests(transport)[2:] == [
+        ("GET", usage_path, {"maxResults": ["50"]}),
+        ("GET", usage_path, {"maxResults": ["50"], "nextPageToken": ["type-cursor"]}),
+        ("GET", "/rest/api/3/issuetype/project", {"projectId": ["20001"]}),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("code", "payload", "expected"),
+    [
+        (200, usage_page("issueTypes", []), {"status": "available", "issue_types": []}),
+        (
+            403,
+            {},
+            {
+                "status": "unavailable",
+                "reason": "permission_denied",
+                "http_status": 403,
+            },
+        ),
+        (404, {}, {"status": "unavailable", "reason": "not_found", "http_status": 404}),
+        (
+            200,
+            {"projectId": "90000", **usage_page("issueTypes", [])},
+            {"status": "unavailable", "reason": "invalid_response"},
+        ),
+    ],
+)
+def test_issue_type_usage_distinguishes_empty_denied_missing_and_invalid(
+    http_client: Callable,
+    code: int,
+    payload: dict[str, Any],
+    expected: dict[str, Any],
+) -> None:
+    workflow = {"id": "workflow", "name": "Design review"}
+    client, transport = http_client(
+        (200, PROJECT), (200, {"values": [workflow]}), (code, payload)
+    )
+
+    result = client.search_workflows(project_key="KAN", include_issue_types=True)
+
+    assert result["workflows"] == [{**workflow, "issue_type_usage": expected}]
+    assert transport.call_count == 3
+
+
+def test_issue_type_names_failure_keeps_verified_ids(http_client: Callable) -> None:
+    client, _ = http_client(
+        (200, PROJECT),
+        (200, {"values": [{"id": "workflow", "name": "Design review"}]}),
+        (200, usage_page("issueTypes", ["30009"])),
+        (403, {}),
+    )
+
+    result = client.search_workflows(project_key="KAN", include_issue_types=True)
+
+    assert result["workflows"][0]["issue_type_usage"] == {
+        "status": "available",
+        "issue_types": [{"id": "30009"}],
+    }
+
+
+def test_repeated_issue_type_cursor_does_not_report_partial_assignments(
+    http_client: Callable,
+) -> None:
+    client, transport = http_client(
+        (200, PROJECT),
+        (200, {"values": [{"id": "workflow", "name": "Design review"}]}),
+        (200, usage_page("issueTypes", ["30009"], "repeat")),
+        (200, usage_page("issueTypes", ["30010"], "repeat")),
+    )
+
+    result = client.search_workflows(project_key="KAN", include_issue_types=True)
+
+    assert result["workflows"][0]["issue_type_usage"] == {
+        "status": "unavailable",
+        "reason": "invalid_response",
+    }
+    assert transport.call_count == 4
+
+
+def test_named_workflow_usage_paginates_projects_and_omits_invisible_contexts(
+    http_client: Callable,
+) -> None:
+    workflow = {"id": "workflow", "name": "Design review", "scope": GLOBAL_SCOPE}
+    another = {"id": "another", "name": "Design review", "scope": PROJECT_SCOPE}
+    workflow_page = {"values": [workflow, another], "isLast": True}
+    project = {"id": "20001", "key": "DESIGN", "name": "Design"}
+    other_project = {"id": "20003", "key": "OPS", "name": "Operations"}
+    client, transport = http_client(
+        (200, workflow_page),
+        (200, usage_page("projects", ["20001", "20002"], "project-cursor")),
+        (200, project),
+        (200, usage_page("issueTypes", ["30009"])),
+        (200, [{"id": "30009", "name": "Accessibility Review"}]),
+        (403, {}),
+        (200, workflow_page),
+        (200, usage_page("projects", ["20003"])),
+        (200, other_project),
+        (200, usage_page("issueTypes", ["30013"])),
+        (200, [{"id": "30013", "name": "Incident Review"}]),
+    )
+
+    first = client.search_workflows(
+        name="Design review",
+        include_issue_types=True,
+        project_usage_workflow_id="workflow",
+    )
+    assert first["workflows"] == [
+        {
+            **workflow,
+            "project_usage": {
+                "status": "available",
+                "projects": [
+                    {
+                        **project,
+                        "issue_type_usage": {
+                            "status": "available",
+                            "issue_types": [
+                                {"id": "30009", "name": "Accessibility Review"}
+                            ],
+                        },
+                    }
+                ],
+                "next_page_token": "project-cursor",
+            },
+        },
+        another,
+    ]
+    next_page = client.search_workflows(
+        name="Design review",
+        include_issue_types=True,
+        project_usage_workflow_id="workflow",
+        project_usage_page_token="project-cursor",
+    )
+    assert next_page["workflows"][0]["project_usage"] == {
+        "status": "available",
+        "projects": [
+            {
+                **other_project,
+                "issue_type_usage": {
+                    "status": "available",
+                    "issue_types": [{"id": "30013", "name": "Incident Review"}],
+                },
+            }
+        ],
+        "next_page_token": None,
+    }
+    expected_path = "/rest/api/3/workflow/workflow/projectUsages"
+    usage_calls = [call for call in requests(transport) if "Usages" in call[1]]
+    assert usage_calls == [
+        ("GET", expected_path, {"maxResults": ["10"]}),
+        (
+            "GET",
+            "/rest/api/3/workflow/workflow/project/20001/issueTypeUsages",
+            {"maxResults": ["50"]},
+        ),
+        (
+            "GET",
+            expected_path,
+            {"maxResults": ["10"], "nextPageToken": ["project-cursor"]},
+        ),
+        (
+            "GET",
+            "/rest/api/3/workflow/workflow/project/20003/issueTypeUsages",
+            {"maxResults": ["50"]},
+        ),
+    ]
+
+
+def test_cross_project_usage_respects_the_allowlist(http_client: Callable) -> None:
+    matching = {"id": "allowed", "name": "Design review", "scope": GLOBAL_SCOPE}
+    external = {
+        "id": "external",
+        "name": "Design review",
+        "scope": {"type": "PROJECT", "project": {"id": "20000"}},
+    }
+    second_project = {"key": "DESIGN", "id": "10002"}
+    client, transport = http_client(
+        (200, second_project),
+        (200, {"values": [matching]}),
+        (200, PROJECT),
+        (200, {"values": [matching, external]}),
+        (200, usage_page("projects", ["20000", "10000"])),
+        (200, PROJECT),
+        (200, usage_page("issueTypes", [])),
+        projects_filter="KAN,DESIGN",
+    )
+
+    result = client.search_workflows(name="Design review", include_issue_types=True)
+
+    assert result["total"] == 1
+    assert result["workflows"] == [
+        {
+            **matching,
+            "project_usage": {
+                "status": "available",
+                "next_page_token": None,
+                "projects": [
+                    {
+                        **PROJECT,
+                        "issue_type_usage": {"status": "available", "issue_types": []},
+                    }
+                ],
+            },
+        }
+    ]
+    assert [
+        params["projectId"]
+        for _, path, params in requests(transport)
+        if path == "/rest/api/3/workflows/search"
+    ] == [["10002"], ["10000"]]
+    assert all(
+        "20000" not in path and "external" not in path
+        for _, path, _ in requests(transport)
+    )
+
+
+def test_ordinary_cross_project_search_still_requires_allowed_project(
+    http_client: Callable,
+) -> None:
+    client, transport = http_client(projects_filter="KAN")
+    with pytest.raises(ScopeViolationError, match="allowed project_key"):
+        client.search_workflows(name="Design review")
+    transport.assert_not_called()
+
+
+@pytest.mark.parametrize("visible", [False, True])
+def test_terminal_project_usage_reports_failed_project_resolution(
+    http_client: Callable,
+    *,
+    visible: bool,
+) -> None:
+    project_ids = ["10000", "10002"] if visible else ["10002"]
+    replies: list[tuple[int, Any]] = [
+        (200, {"values": [{"id": "workflow", "name": "Design review"}]}),
+        (200, usage_page("projects", project_ids)),
+    ]
+    if visible:
+        replies.extend([(200, PROJECT), (200, usage_page("issueTypes", []))])
+    replies.append((503, {"errorMessages": ["Service unavailable"]}))
+    client, transport = http_client(*replies)
+
+    result = client.search_workflows(name="Design review", include_issue_types=True)
+
+    usage = result["workflows"][0]["project_usage"]
+    assert usage["status"] == ("partial" if visible else "unavailable")
+    assert usage["reason"] == "request_failed"
+    assert usage["http_status"] == 503
+    assert usage["next_page_token"] is None
+    assert [project["id"] for project in usage["projects"]] == (
+        ["10000"] if visible else []
+    )
+    assert requests(transport)[-1][1] == "/rest/api/2/project/10002"
+
+
+def test_cross_project_usage_keeps_visible_results_with_mixed_permissions(
+    http_client: Callable,
+) -> None:
+    matching = {"id": "visible", "name": "Design review", "scope": PROJECT_SCOPE}
+    inaccessible = {"id": "discarded", "name": "Design review", "scope": GLOBAL_SCOPE}
+    client, transport = http_client(
+        (200, {"key": "DESIGN", "id": "10002"}),
+        (200, {"values": [inaccessible], "isLast": False}),
+        (403, {"errorMessages": ["No workflow permission"]}),
+        (200, PROJECT),
+        (200, {"values": [matching], "isLast": True}),
+        (404, {"errorMessages": ["Project missing"]}),
+        (200, usage_page("projects", ["10002", "10000"])),
+        (200, PROJECT),
+        (200, usage_page("issueTypes", [])),
+        projects_filter="DESIGN,KAN,OPS",
+    )
+
+    result = client.search_workflows(name="Design review", include_issue_types=True)
+
+    assert result["total"] == 1
+    workflow = result["workflows"][0]
+    assert workflow["id"] == "visible"
+    assert [context["key"] for context in workflow["project_usage"]["projects"]] == [
+        "KAN"
+    ]
+    assert all(
+        "discarded" not in path and "10002" not in path
+        for _, path, _ in requests(transport)
+    )
+
+
+def test_cross_project_usage_does_not_hide_invalid_credentials(
+    http_client: Callable,
+) -> None:
+    client, transport = http_client(
+        (401, {"errorMessages": ["Authentication failed"]}),
+        projects_filter="DESIGN,KAN",
+    )
+
+    with pytest.raises(MCPAtlassianAuthenticationError, match="401"):
+        client.search_workflows(name="Design review", include_issue_types=True)
+
+    assert transport.call_count == 1
+
+
+def test_cross_project_usage_requires_a_name_and_rejects_an_unrelated_cursor(
+    http_client: Callable,
+) -> None:
+    client, transport = http_client(
+        (200, {"values": [{"id": "actual", "name": "Design review"}]})
+    )
+
+    with pytest.raises(ValueError, match="exact workflow name"):
+        client.search_workflows(include_issue_types=True)
+    with pytest.raises(ValueError, match="must match a workflow"):
+        client.search_workflows(
+            name="Design review",
+            include_issue_types=True,
+            project_usage_workflow_id="unrelated",
+            project_usage_page_token="cursor",
+        )
+    assert transport.call_count == 1
+
+
+PROJECT_SCHEME = {
+    "id": "42",
+    "name": "Project workflow scheme",
+    "description": "Existing description",
+    "version": VERSION,
+    "scope": PROJECT_SCOPE,
+    "defaultWorkflow": {"id": "old"},
+    "workflowsForIssueTypes": [
+        {"workflow": {"id": "old"}, "issueTypeIds": ["1", "2"]},
+        {"workflow": {"id": "new"}, "issueTypeIds": ["3"]},
+        {"workflow": {"id": "other"}, "issueTypeIds": ["4"]},
+    ],
+}
+REPLACEMENT = [
+    {"workflowId": "old", "issueTypeIds": ["2"]},
+    {"workflowId": "new", "issueTypeIds": ["3", "1"]},
+    {"workflowId": "other", "issueTypeIds": ["4"]},
+]
+DESTINATION = {"workflows": [{"id": "new", "scope": PROJECT_SCOPE}]}
+MIGRATION_PLAN = {
+    "statusMappingsByIssueTypes": [{"issueTypeId": "1", "statusIds": ["10"]}],
+    "statusesPerWorkflow": [{"workflowId": "new", "statuses": ["20", "21"]}],
+}
+
+
+def test_assignment_submits_one_type_override_and_tracks_task(
+    http_client: Callable,
+) -> None:
+    task = {"id": "501", "status": "COMPLETE", "result": {"numberOfFailedIssues": 0}}
+    client, transport = http_client(
+        (200, PROJECT),
+        (200, [PROJECT_SCHEME]),
+        (200, DESTINATION),
+        (200, MIGRATION_PLAN),
+        (303, None, {"Location": "https://test.atlassian.net/rest/api/3/task/501"}),
+        (200, PROJECT),
+        (200, task),
+        projects_filter="KAN",
+    )
+
+    result = client.assign_workflow_to_issue_type(
+        "KAN",
+        "1",
+        "new",
+        status_mappings=[
+            WorkflowAssignmentMapping(old_status_id="10", new_status_id="20")
+        ],
+    )
+
+    assert result == {"status": "submitted", "task_id": "501"}
+    assert client.get_workflow_task("501", project_key="KAN") == task
+    assert requests(transport)[3:5] == [
+        (
+            "POST",
+            "/rest/api/3/workflowscheme/update/mappings",
+            {"id": "42", "workflowsForIssueTypes": REPLACEMENT},
+        ),
+        (
+            "POST",
+            "/rest/api/3/workflowscheme/update",
+            {
+                "id": "42",
+                "name": "Project workflow scheme",
+                "description": "Existing description",
+                "version": VERSION,
+                "workflowsForIssueTypes": REPLACEMENT,
+                "statusMappingsByIssueTypeOverride": [
+                    {
+                        "issueTypeId": "1",
+                        "statusMappings": [{"oldStatusId": "10", "newStatusId": "20"}],
+                    }
+                ],
+            },
+        ),
+    ]
+    assert requests(transport)[-1] == ("GET", "/rest/api/3/task/501", {})
+
+
+def test_assignment_plan_is_non_mutating(http_client: Callable) -> None:
+    client, transport = http_client(
+        (200, PROJECT),
+        (200, [PROJECT_SCHEME]),
+        (200, DESTINATION),
+        (200, MIGRATION_PLAN),
+    )
+
+    result = client.assign_workflow_to_issue_type("KAN", "1", "new", validate_only=True)
+
+    assert result == {
+        "status": "planned",
+        "issue_type_id": "1",
+        "workflow_id": "new",
+        "required_status_ids": ["10"],
+        "migration_plan": MIGRATION_PLAN,
+    }
+    assert requests(transport)[-1][1] == "/rest/api/3/workflowscheme/update/mappings"
+
+
+@pytest.mark.parametrize(
+    ("scheme", "target", "plan", "mappings", "expected"),
+    [
+        (
+            PROJECT_SCHEME | {"scope": GLOBAL_SCOPE},
+            DESTINATION,
+            MIGRATION_PLAN,
+            [],
+            "scheme must be owned",
+        ),
+        (
+            PROJECT_SCHEME,
+            {"workflows": [{"id": "new", "scope": GLOBAL_SCOPE}]},
+            MIGRATION_PLAN,
+            [],
+            "destination workflow must be owned",
+        ),
+        (
+            PROJECT_SCHEME,
+            DESTINATION,
+            MIGRATION_PLAN,
+            [],
+            "each required source status",
+        ),
+        (
+            PROJECT_SCHEME,
+            DESTINATION,
+            MIGRATION_PLAN,
+            [("10", "99")],
+            "destination status",
+        ),
+        (
+            PROJECT_SCHEME,
+            DESTINATION,
+            MIGRATION_PLAN,
+            [("10", "20"), ("10", "21")],
+            "each required source status",
+        ),
+        (
+            PROJECT_SCHEME,
+            DESTINATION,
+            MIGRATION_PLAN
+            | {
+                "statusMappingsByIssueTypes": [
+                    {"issueTypeId": "2", "statusIds": ["10"]}
+                ]
+            },
+            [],
+            "migration for another issue type",
+        ),
+    ],
+)
+def test_assignment_refuses_unsafe_updates(
+    http_client: Callable,
+    scheme: dict[str, Any],
+    target: dict[str, Any],
+    plan: dict[str, Any],
+    mappings: list[tuple[str, str]],
+    expected: str,
+) -> None:
+    client, transport = http_client(
+        (200, PROJECT), (200, [scheme]), (200, target), (200, plan)
+    )
+
+    with pytest.raises(ValueError, match=expected):
+        client.assign_workflow_to_issue_type(
+            "KAN",
+            "1",
+            "new",
+            status_mappings=[
+                WorkflowAssignmentMapping(old_status_id=source, new_status_id=dest)
+                for source, dest in mappings
+            ],
+        )
+
+    assert "/rest/api/3/workflowscheme/update" not in [
+        path for _, path, _ in requests(transport)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("extra", "workflow_id", "expected"),
+    [
+        (
+            {},
+            "old",
+            {"status": "unchanged", "workflow_id": "old", "issue_type_id": "1"},
+        ),
+        ({"taskId": "699"}, "new", {"status": "pending", "task_id": "699"}),
+    ],
+)
+def test_assignment_is_idempotent_while_pending_or_already_applied(
+    http_client: Callable,
+    extra: dict[str, Any],
+    workflow_id: str,
+    expected: dict[str, Any],
+) -> None:
+    client, transport = http_client((200, PROJECT), (200, [PROJECT_SCHEME | extra]))
+
+    assert client.assign_workflow_to_issue_type("KAN", "1", workflow_id) == expected
+    assert transport.call_count == 2
+
+
+def test_assignment_never_follows_an_untrusted_task_location(
+    http_client: Callable,
+) -> None:
+    client, transport = http_client(
+        (200, PROJECT),
+        (200, [PROJECT_SCHEME]),
+        (200, DESTINATION),
+        (200, {}),
+        (303, None, {"Location": "https://elsewhere.example/rest/api/3/task/502"}),
+    )
+
+    with pytest.raises(ValueError, match="no usable task"):
+        client.assign_workflow_to_issue_type("KAN", "1", "new")
+
+    assert transport.call_count == 5
+
+
+def test_scoped_task_requires_project_provenance(http_client: Callable) -> None:
+    client, transport = http_client(
+        (200, PROJECT),
+        (200, [PROJECT_SCHEME]),
+        projects_filter="KAN",
+    )
+
+    with pytest.raises(ScopeViolationError, match="could not be verified"):
+        client.get_workflow_task("502", project_key="KAN")
+
+    assert transport.call_count == 2
+
+
+def test_scoped_scheme_read_rejects_a_shared_global_scheme(
+    http_client: Callable,
+) -> None:
+    client, transport = http_client(
+        (200, PROJECT),
+        (200, [PROJECT_SCHEME | {"scope": GLOBAL_SCOPE}]),
+        projects_filter="KAN",
+    )
+    with pytest.raises(ScopeViolationError, match="outside the requested project"):
+        client.get_project_workflow_scheme("KAN")
+    assert transport.call_count == 2
+
+
+def test_assignment_propagates_scheme_revision_conflict_without_retry(
+    http_client: Callable,
+) -> None:
+    from requests.exceptions import HTTPError
+
+    client, transport = http_client(
+        (200, PROJECT),
+        (200, [PROJECT_SCHEME]),
+        (200, DESTINATION),
+        (200, {}),
+        (409, {"errorMessages": ["Scheme changed"]}),
+    )
+    with pytest.raises(HTTPError, match="Scheme changed"):
+        client.assign_workflow_to_issue_type("KAN", "1", "new")
+    assert transport.call_count == 5
+
+
+def test_status_description_update_preserves_live_name_and_category(
+    http_client: Callable,
+) -> None:
+    status = {
+        "id": "30",
+        "name": "Review",
+        "statusCategory": "IN_PROGRESS",
+        "description": "Old",
+        "scope": PROJECT_SCOPE,
+    }
+    client, transport = http_client(
+        (200, PROJECT),
+        (200, [status]),
+        (204, None),
+        projects_filter="KAN",
+    )
+
+    result = client.update_workflow_status_description(
+        "30", "Restored", project_key="KAN"
+    )
+
+    assert result == {"status": "updated", "status_id": "30"}
+    assert requests(transport)[-1] == (
+        "PUT",
+        "/rest/api/3/statuses",
+        {
+            "statuses": [
+                {
+                    "id": "30",
+                    "name": "Review",
+                    "statusCategory": "IN_PROGRESS",
+                    "description": "Restored",
+                }
+            ],
+        },
+    )
+
+
+def test_status_description_update_cannot_modify_global_from_project(
+    http_client: Callable,
+) -> None:
+    client, transport = http_client(
+        (200, PROJECT),
+        (200, [{"id": "30", "scope": GLOBAL_SCOPE}]),
+        projects_filter="KAN",
+    )
+    with pytest.raises(ScopeViolationError, match="outside the requested update"):
+        client.update_workflow_status_description("30", "Restored", project_key="KAN")
+    assert transport.call_count == 2
+
+
+def test_board_configuration_is_read_only(http_client: Callable) -> None:
+    board = {
+        "id": 42,
+        "columnConfig": {"columns": [{"name": "Open", "statuses": [{"id": "30"}]}]},
+    }
+    client, transport = http_client((200, board))
+    assert client.get_board_configuration("42") == board
+    assert requests(transport) == [
+        ("GET", "/rest/agile/1.0/board/42/configuration", {})
+    ]
+
+
+def test_board_configuration_denies_board_with_an_out_of_scope_filter_project(
+    http_client: Callable,
+) -> None:
+    client, transport = http_client(
+        (200, {"values": [{"key": "KAN"}, {"key": "OTHER"}], "isLast": True}),
+        projects_filter="KAN",
+    )
+    with pytest.raises(ScopeViolationError, match="outside the configured"):
+        client.get_board_configuration("42")
+    assert requests(transport) == [
+        (
+            "GET",
+            "/rest/agile/1.0/board/42/project",
+            {"startAt": ["0"], "maxResults": ["50"]},
+        ),
+    ]
+
+
+def test_scoped_board_configuration_omits_the_kanban_subquery(
+    http_client: Callable,
+) -> None:
+    client, _ = http_client(
+        (200, {"values": [{"key": "KAN"}], "isLast": True}),
+        (200, {"id": 42, "columnConfig": {}, "subQuery": {"query": "project = OTHER"}}),
+        projects_filter="KAN",
+    )
+    assert client.get_board_configuration("42") == {"id": 42, "columnConfig": {}}

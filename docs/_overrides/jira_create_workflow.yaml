@@ -25,4 +25,4 @@ notes: |
   }
   ```
 
-  Supply a team-managed project key for a project-scoped workflow. Use UUID references for proposed new statuses. Supported transition rules and rule parameters depend on Jira and the installed apps. A project allowlist prevents creating global workflows. The tool, including validation, is hidden in server read-only mode.
+  Supply a team-managed project key for a project-scoped workflow. Use UUID references for proposed new statuses. For a reused ID, the server copies the existing name, category and description into the Jira request. Use `jira_update_workflow_status_description` for an explicit description change. Supported rules depend on Jira and installed apps. A project allowlist prevents creating global workflows. The tool, including validation, is hidden in server read-only mode.

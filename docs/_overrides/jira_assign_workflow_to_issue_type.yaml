@@ -1,0 +1,4 @@
+notes: |
+  Read the current scheme with `jira_get_project_workflow_scheme`, then call with `validate_only: true` to obtain Jira's migration plan. Supply each required mapping as `{"old_status_id": "10001", "new_status_id": "10002"}`. Destination IDs must belong to the destination workflow. The update preserves the other issue types and carries the current scheme revision. It applies to a project-owned scheme and destination workflow in a team-managed project.
+
+  A pending or submitted response includes a numeric task ID. Poll `jira_get_workflow_task` and reread the scheme to confirm the effective assignment. If the assignment is already in place the tool returns `unchanged`.

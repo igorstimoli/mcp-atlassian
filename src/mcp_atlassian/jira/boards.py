@@ -5,15 +5,43 @@ from typing import Any
 
 import requests
 
+from ..exceptions import ScopeViolationError
 from ..models.jira import JiraBoard
+from ..utils.decorators import handle_auth_errors
+from ..utils.urls import path_segment
 from .client import JiraClient
-from .scope import allowed_project_keys, board_in_scope
+from .scope import allowed_project_keys, board_in_scope, board_project_keys
 
 logger = logging.getLogger("mcp-jira")
 
 
 class BoardsMixin(JiraClient):
     """Mixin for Jira boards operations."""
+
+    @handle_auth_errors("Jira board configuration")
+    def get_board_configuration(self, board_id: str) -> dict[str, Any]:
+        """Read a Cloud board's configuration, including column status IDs."""
+        if not self.config.is_cloud:
+            raise ValueError("Board configuration is only supported on Jira Cloud.")
+        allowed = allowed_project_keys(self.config)
+        if allowed is not None:
+            projects = board_project_keys(self.jira, board_id)
+            if projects is None or not projects <= allowed:
+                raise ScopeViolationError(
+                    "The board configuration is outside the configured JIRA_PROJECTS_FILTER "
+                    "or its projects could not be verified."
+                )
+        result = self.jira.get(
+            f"rest/agile/1.0/board/{path_segment(board_id)}/configuration"
+        )
+        if not isinstance(result, dict):
+            raise ValueError(
+                "Jira returned an unexpected board configuration response."
+            )
+        if allowed is not None:
+            # A Kanban subquery can mention additional projects explicitly.
+            return {key: value for key, value in result.items() if key != "subQuery"}
+        return result
 
     def get_all_agile_boards(
         self,

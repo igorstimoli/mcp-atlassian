@@ -21,6 +21,7 @@ from mcp_atlassian.models.jira import JiraAttachment
 from mcp_atlassian.models.jira.common import JiraUser
 from mcp_atlassian.models.jira.workflow_requests import (
     StatusCategory,
+    WorkflowAssignmentMapping,
     WorkflowCreateDefinition,
     WorkflowStatusDefinition,
     WorkflowUpdateDefinition,
@@ -3946,7 +3947,7 @@ async def search_workflows(
     ctx: Context,
     project_key: Annotated[
         str | None,
-        Field(description="Project key, such as KAN. Omit for all visible workflows."),
+        Field(description="Project key, such as PROJ. Omit for all visible workflows."),
     ] = None,
     name: Annotated[
         str | None,
@@ -3960,6 +3961,27 @@ async def search_workflows(
         int,
         Field(description="Maximum number of workflows per page (1–50).", ge=1, le=50),
     ] = 20,
+    *,
+    include_issue_types: Annotated[
+        bool,
+        Field(
+            description="Include issue type assignments. Supply a project key or exact workflow name."
+        ),
+    ] = False,
+    project_usage_workflow_id: Annotated[
+        str | None,
+        Field(
+            description="Workflow ID from a matching result when paging its projects.",
+            min_length=1,
+        ),
+    ] = None,
+    project_usage_page_token: Annotated[
+        str | None,
+        Field(
+            description="Next project page token from that workflow's project_usage.",
+            min_length=1,
+        ),
+    ] = None,
 ) -> str:
     """List visible global and project workflows on Jira Cloud.
 
@@ -3971,9 +3993,20 @@ async def search_workflows(
     Follow next_start_at with the same filters, even if a page has no exact
     match. The total counts Jira's candidates before exact-name matching.
 
+    With include_issue_types and a project key, each workflow includes
+    issue_type_usage for that project. With an exact name and no project key,
+    project_usage returns up to ten visible project contexts per matching
+    workflow. Follow its next_page_token with the same name and workflow page,
+    passing project_usage_workflow_id and project_usage_page_token.
+
+    An available assignment can be empty. An unavailable assignment includes
+    a reason. Issue type names are included when readable, with IDs always
+    included for verified assignments.
+
     Site-wide visibility depends on Administer Jira. Project workflows can also
     be read with Administer projects or View (read-only) workflow permission.
-    A project key is required when JIRA_PROJECTS_FILTER is configured.
+    With JIRA_PROJECTS_FILTER, an exact-name assignment lookup searches only
+    allowed projects. Other searches require an allowed project key.
     """
     jira = await get_jira_fetcher(ctx)
     result = await run_fetcher_call(
@@ -3982,6 +4015,9 @@ async def search_workflows(
         name=name,
         start_at=start_at,
         limit=limit,
+        include_issue_types=include_issue_types,
+        project_usage_workflow_id=project_usage_workflow_id,
+        project_usage_page_token=project_usage_page_token,
     )
     return json.dumps(result, indent=2, ensure_ascii=False)
 
@@ -4092,6 +4128,154 @@ async def create_status(
         project_key=project_key,
         description=description,
     )
+    return json.dumps(result, indent=2, ensure_ascii=False)
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "cloud_only", "toolset:jira_projects"},
+    annotations={"title": "Get Project Workflow Scheme", "readOnlyHint": True},
+)
+async def get_project_workflow_scheme(ctx: Context, project_key: str) -> str:
+    """Read a Jira Cloud project's effective scheme and issue type assignments."""
+    jira = await get_jira_fetcher(ctx)
+    result = await run_fetcher_call(jira.get_project_workflow_scheme, project_key)
+    return json.dumps(result, indent=2, ensure_ascii=False)
+
+
+@jira_mcp.tool(
+    tags={"jira", "write", "cloud_only", "toolset:jira_projects"},
+    annotations={
+        "title": "Assign Workflow to Issue Type",
+        "readOnlyHint": False,
+        "destructiveHint": True,
+    },
+)
+@check_write_access
+async def assign_workflow_to_issue_type(
+    ctx: Context,
+    project_key: str,
+    issue_type_id: Annotated[str, Field(pattern=NUMERIC_ID_PATTERN)],
+    workflow_id: Annotated[str, Field(min_length=1)],
+    *,
+    status_mappings: list[WorkflowAssignmentMapping] | None = None,
+    validate_only: bool = False,
+) -> str:
+    """Assign a project-owned workflow to one issue type in a team-managed project.
+
+    Use validate_only to read Jira's migration plan. For each required source
+    status, pass its old_status_id and the new_status_id in the destination
+    workflow. Use jira_get_workflow_task for a pending or submitted task ID.
+    """
+    jira = await get_jira_fetcher(ctx)
+    result = await run_fetcher_call(
+        jira.assign_workflow_to_issue_type,
+        project_key,
+        issue_type_id,
+        workflow_id,
+        status_mappings=status_mappings,
+        validate_only=validate_only,
+    )
+    return json.dumps(result, indent=2, ensure_ascii=False)
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "cloud_only", "toolset:jira_projects"},
+    annotations={"title": "Get Workflow Task", "readOnlyHint": True},
+)
+async def get_workflow_task(
+    ctx: Context,
+    task_id: Annotated[str, Field(pattern=NUMERIC_ID_PATTERN)],
+    project_key: str | None = None,
+) -> str:
+    """Poll a Jira Cloud workflow task using its numeric ID.
+
+    With a project filter, supply an allowed project key. The task must be
+    known to this server or still appear on the project's workflow scheme.
+    """
+    jira = await get_jira_fetcher(ctx)
+    result = await run_fetcher_call(
+        jira.get_workflow_task, task_id, project_key=project_key
+    )
+    return json.dumps(result, indent=2, ensure_ascii=False)
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "cloud_only", "toolset:jira_projects"},
+    annotations={"title": "Get Workflow Status", "readOnlyHint": True},
+)
+async def get_workflow_status(
+    ctx: Context,
+    status_id: Annotated[str, Field(pattern=NUMERIC_ID_PATTERN)],
+    project_key: str | None = None,
+) -> str:
+    """Read a Jira Cloud status's name, category, description and scope by ID."""
+    jira = await get_jira_fetcher(ctx)
+    result = await run_fetcher_call(
+        jira.get_workflow_status, status_id, project_key=project_key
+    )
+    return json.dumps(result, indent=2, ensure_ascii=False)
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "cloud_only", "toolset:jira_projects"},
+    annotations={"title": "Search Workflow Statuses", "readOnlyHint": True},
+)
+async def search_workflow_statuses(
+    ctx: Context,
+    project_key: str | None = None,
+    name: Annotated[str | None, Field(max_length=255)] = None,
+    start_at: Annotated[int, Field(ge=0)] = 0,
+    limit: Annotated[int, Field(ge=1, le=100)] = 20,
+) -> str:
+    """Search Jira Cloud statuses by name, with optional project scope and paging."""
+    jira = await get_jira_fetcher(ctx)
+    result = await run_fetcher_call(
+        jira.search_workflow_statuses,
+        project_key=project_key,
+        name=name,
+        start_at=start_at,
+        limit=limit,
+    )
+    return json.dumps(result, indent=2, ensure_ascii=False)
+
+
+@jira_mcp.tool(
+    tags={"jira", "write", "cloud_only", "toolset:jira_projects"},
+    annotations={"title": "Update Workflow Status Description", "readOnlyHint": False},
+)
+@check_write_access
+async def update_workflow_status_description(
+    ctx: Context,
+    status_id: Annotated[str, Field(pattern=NUMERIC_ID_PATTERN)],
+    description: str,
+    project_key: str | None = None,
+) -> str:
+    """Update the description of a global or project-owned Jira Cloud status.
+
+    Pass the project key for a project status. Omit it for a global status.
+    Jira receives the current name and category along with the new description.
+    """
+    jira = await get_jira_fetcher(ctx)
+    result = await run_fetcher_call(
+        jira.update_workflow_status_description,
+        status_id,
+        description,
+        project_key=project_key,
+    )
+    return json.dumps(result, indent=2, ensure_ascii=False)
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "cloud_only", "toolset:jira_agile"},
+    annotations={"title": "Get Board Configuration", "readOnlyHint": True},
+)
+async def get_board_configuration(
+    ctx: Context,
+    board_id: Annotated[str, Field(pattern=NUMERIC_ID_PATTERN)],
+) -> str:
+    """Read the Jira Cloud board settings, including columns and their status IDs."""
+    jira = await get_jira_fetcher(ctx)
+    result = await run_fetcher_call(jira.get_board_configuration, board_id)
     return json.dumps(result, indent=2, ensure_ascii=False)
 
 
